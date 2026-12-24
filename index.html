@@ -1923,18 +1923,22 @@ function lrcPathCandidates(song){
     return paths;
 }
 
-// 逐个试，命中就返回 lrc 文本；都没有返回空串
+// 逐个试，命中就返回 lrc 文本
+// checked=true 表示"确实都 404 了"，网络抖动导致的不算，避免一次失败就一直显示没歌词
 async function fetchRepoLyric(song){
+    let checked = true;
     for (const p of lrcPathCandidates(song)){
         try {
             const res = await fetch(encodeURI(p), { cache: 'no-cache' });
             if (!res.ok) continue;
             const text = (await res.text()).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
             if (!/\S/.test(text)) continue;
-            return text;
-        } catch (e) {}
+            return { text: text, checked: true };
+        } catch (e) {
+            checked = false;   // 网络异常/被中断：不能断定仓库里没有
+        }
     }
-    return '';
+    return { text: '', checked: checked };
 }
 
 // online=false 时只查仓库文件和本机缓存；online=true 还会联网检索 LRCLIB
@@ -1954,12 +1958,12 @@ async function loadLyricFor(item, token, online) {
     // 2) 仓库里的 lrc 文件
     if (!repoLrcMissed[id] && song.url){
         const repoLrc = await fetchRepoLyric(song);
-        if (repoLrc){
+        if (repoLrc.text){
             setItemLyric(item, true);
-            if (token === lyricToken) applyLyricText(repoLrc);
+            if (token === lyricToken) applyLyricText(repoLrc.text);
             return true;
         }
-        repoLrcMissed[id] = 1;
+        if (repoLrc.checked) repoLrcMissed[id] = 1;   // 确认没有，本次不再重复查
     }
 
     // 3) 本机缓存（LRCLIB 之前搜到的）
@@ -1977,7 +1981,7 @@ async function loadLyricFor(item, token, online) {
 
     lyricAbortCtrl = new AbortController();
     let best = null;
-    for (const q of info.queries.slice(0, 2)){
+    for (const q of info.queries.slice(0, 3)){
         if (lyricAbortCtrl.signal.aborted) break;
         const res = await lrclibSearch(q, lyricAbortCtrl.signal);
         if (!res || !res.length) continue;
