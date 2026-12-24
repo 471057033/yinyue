@@ -4,7 +4,8 @@
   部署：把 index.html + playlist.json（+ music/ 目录，如果音频也放这里）一起上传到仓库，
          Settings → Pages 选分支和根目录即可。
   改歌单：直接编辑 playlist.json；或在网页里「添加」后点「列表 → 导出 playlist.json」下载替换。
-  歌词：播放时自动向 LRCLIB 匹配，缓存在浏览器本地。
+  歌词：优先用仓库里的 lrc 文件（lyrics/<名字>.lrc，<名字> 与音频文件名一致），
+        没有就播放时自动向 LRCLIB 匹配，结果缓存在浏览器本地。
 -->
 <html lang="zh-CN">
 <head>
@@ -976,7 +977,8 @@
                         <b>静态版说明（没有服务器，全靠浏览器）</b>
                         <div>· 这里的添加 / 改名 / 删除只改<b>你这台电脑的浏览器</b>（存在 localStorage），刷新不丢，但别人打开看不到</div>
                         <div>· 想让所有人看到：到「列表」点「💾 导出 playlist.json」，用下载的文件覆盖仓库里的同名文件并提交</div>
-                        <div>· 歌词播放时自动联网匹配（LRCLIB），匹配到的缓存在本机，不需要准备 lrc 文件</div>
+                        <div>· 歌词优先用仓库里的文件：<code>lyrics/&lt;名字&gt;.lrc</code>，<code>&lt;名字&gt;</code> 与音频文件名一致（<code>music/Alan Walker - Faded.mp3</code> → <code>lyrics/Alan Walker - Faded.lrc</code>）；放 <code>music/</code> 里或和 <code>index.html</code> 同级也认</div>
+                        <div>· 仓库里没有对应 lrc 的，播放时自动联网匹配（LRCLIB），结果缓存在本机；所以想给某首歌指定歌词，扔一个同名 lrc 进去就覆盖了</div>
                     </div>
                 </div>
             </div>
@@ -1894,11 +1896,73 @@ async function lrclibSearch(q, signal){
     }
 }
 
-// online=false 只读本机缓存的歌词；online=true 再联网检索
+/* ================= 歌词来源（按顺序找，找到就用） =================
+   1) playlist.json 里自带的 lrc 字段（一般不用）
+   2) 仓库里的 lrc 文件，三个位置都认：
+        lyrics/<名字>.lrc      ← 推荐
+        music/<名字>.lrc       （和 mp3 放一起）
+        <名字>.lrc             （和 index.html 放一起）
+      <名字> = 音频文件名去掉扩展名，
+      例：music/Alan Walker - Faded.mp3 → lyrics/Alan Walker - Faded.lrc
+   3) 本机缓存的歌词 → 现场请求 LRCLIB
+   ================================================================ */
+const repoLrcMissed = {};   // 本次打开页面里已经确认"仓库没有"的歌曲，避免反复 404
+
+function lrcPathCandidates(song){
+    const names = [];
+    const add = n => { n = String(n || '').trim(); if (n && names.indexOf(n) < 0) names.push(n); };
+    try {
+        const base = decodeURIComponent((new URL(song.url).pathname.split('/').pop() || '')).replace(/\.[a-z0-9]{2,5}$/i, '');
+        add(base);
+    } catch (e) {}
+    add(song.title);
+    const paths = [];
+    names.forEach(n => paths.push('lyrics/' + n + '.lrc'));
+    names.forEach(n => paths.push('music/' + n + '.lrc'));
+    if (names[0]) paths.push(names[0] + '.lrc');
+    return paths;
+}
+
+// 逐个试，命中就返回 lrc 文本；都没有返回空串
+async function fetchRepoLyric(song){
+    for (const p of lrcPathCandidates(song)){
+        try {
+            const res = await fetch(encodeURI(p), { cache: 'no-cache' });
+            if (!res.ok) continue;
+            const text = (await res.text()).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+            if (!/\S/.test(text)) continue;
+            return text;
+        } catch (e) {}
+    }
+    return '';
+}
+
+// online=false 时只查仓库文件和本机缓存；online=true 还会联网检索 LRCLIB
 async function loadLyricFor(item, token, online) {
     const id = item ? item.dataset.id : '';
     if (!id) return false;
 
+    const song = SONGS.find(s => s.id === id) || { id: id, title: item.dataset.title || '', url: item.dataset.url || '' };
+
+    // 1) playlist.json 自带歌词
+    if (song.lrc){
+        setItemLyric(item, true);
+        if (token === lyricToken) applyLyricText(song.lrc);
+        return true;
+    }
+
+    // 2) 仓库里的 lrc 文件
+    if (!repoLrcMissed[id] && song.url){
+        const repoLrc = await fetchRepoLyric(song);
+        if (repoLrc){
+            setItemLyric(item, true);
+            if (token === lyricToken) applyLyricText(repoLrc);
+            return true;
+        }
+        repoLrcMissed[id] = 1;
+    }
+
+    // 3) 本机缓存（LRCLIB 之前搜到的）
     if (LYRIC[id]){
         setItemLyric(item, true);
         if (token === lyricToken) applyLyricText(LYRIC[id]);
@@ -1909,8 +1973,7 @@ async function loadLyricFor(item, token, online) {
     let duration = 0;
     if (token === lyricToken && audio.duration && isFinite(audio.duration)) duration = Math.round(audio.duration);
 
-    const song = SONGS.find(s => s.id === id);
-    const info = guessSongInfo(song ? (song.title || song.url) : (item.dataset.title || item.dataset.url));
+    const info = guessSongInfo(song.title || song.url);
 
     lyricAbortCtrl = new AbortController();
     let best = null;
